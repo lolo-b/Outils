@@ -7,6 +7,9 @@ Seules les erreurs sont écrites dans les logs (stderr).
 
 Version 2026.11.17
 """
+import os
+os.environ["SSL_CERT_FILE"] = "/etc/ssl/certs/ca-certificates.crt"
+os.environ["REQUESTS_CA_BUNDLE"] = "/etc/ssl/certs/ca-certificates.crt"
 
 import asyncio
 import sys
