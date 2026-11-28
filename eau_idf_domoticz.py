@@ -7,16 +7,17 @@ Seules les erreurs sont écrites dans les logs (stderr).
 
 Version 2026.11.17
 """
-import os
-os.environ["SSL_CERT_FILE"] = "/etc/ssl/certs/ca-certificates.crt"
-os.environ["REQUESTS_CA_BUNDLE"] = "/etc/ssl/certs/ca-certificates.crt"
 
 import asyncio
+import ssl
 import sys
 from datetime import date, timedelta
 
+import aiohttp
 import requests
 from pyeauidf import EauIDFClient
+
+CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
 
 # ==================== CONFIGURATION ====================
 EMAIL = "laurent.bauvineau@gmail.com"
@@ -62,41 +63,40 @@ def push_to_domoticz(counter_liters: int, usage_liters: int, date_str: str) -> N
 
 async def main() -> None:
     try:
-        async with EauIDFClient(EMAIL, PASSWORD) as client:
-            await client.login()
+        ssl_ctx = ssl.create_default_context(cafile=CA_BUNDLE)
+        connector = aiohttp.TCPConnector(ssl=ssl_ctx)
 
-            end = date.today()
-            start = end - timedelta(days=NB_JOURS)
+        async with aiohttp.ClientSession(connector=connector) as session:
+            async with EauIDFClient(EMAIL, PASSWORD, session=session) as client:
+                await client.login()
 
-            result = await client.get_daily_consumption(
-                start_date=start,
-                end_date=end,
-            )
+                end = date.today()
+                start = end - timedelta(days=NB_JOURS)
 
-            if not result.records:
-                return  # Pas de données : pas considéré comme une erreur
+                result = await client.get_daily_consumption(
+                    start_date=start,
+                    end_date=end,
+                )
 
-            for record in sorted(result.records, key=lambda r: r.date):
-                # Date
-                d = record.date.date() if hasattr(record.date, "date") else record.date
-                date_str = d.isoformat()
+                if not result.records:
+                    return
 
-                # Consommation du jour (litres)
-                usage_liters = int(round(record.consumption_liters))
+                for record in sorted(result.records, key=lambda r: r.date):
+                    d = record.date.date() if hasattr(record.date, "date") else record.date
+                    date_str = d.isoformat()
 
-                # Index cumulé
-                if record.meter_reading is None:
-                    print(f"{date_str} : pas d'index compteur, ignoré", file=sys.stderr)
-                    continue
+                    usage_liters = int(round(record.consumption_liters))
 
-                # Si la valeur est petite (< 100000), on suppose des m³ → litres
-                if record.meter_reading < 100000:
-                    counter_liters = int(round(record.meter_reading * 1000))
-                else:
-                    # Déjà en litres
-                    counter_liters = int(round(record.meter_reading))
+                    if record.meter_reading is None:
+                        print(f"{date_str} : pas d'index compteur, ignoré", file=sys.stderr)
+                        continue
 
-                push_to_domoticz(counter_liters, usage_liters, date_str)
+                    if record.meter_reading < 100000:
+                        counter_liters = int(round(record.meter_reading * 1000))
+                    else:
+                        counter_liters = int(round(record.meter_reading))
+
+                    push_to_domoticz(counter_liters, usage_liters, date_str)
     except Exception as e:
         print(f"Erreur L'Eau d'Île-de-France : {e}", file=sys.stderr)
         sys.exit(1)
