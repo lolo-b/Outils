@@ -13,7 +13,7 @@ import urllib.request
 from decimal import Decimal, InvalidOperation
 
 API = 'https://conso.boris.sh/api/consommation_quotidienne'
-DOMOTICZ = 'http://127.0.0.1:8080'
+DOMOTICZ = 'http://192.168.1.75:8080'
 PRM = '21376845140606'
 IDX = 42
 
