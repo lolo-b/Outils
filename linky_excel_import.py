@@ -23,7 +23,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 # ================== CONFIGURATION A MODIFIER ==============================
-DOMOTICZ_URL = 'http://192.168.1.75:8080'  # URL sur le Raspberry Pi (test : port 8081)
+DOMOTICZ_URL = 'http://127.0.0.1:8080'  # URL sur le Raspberry Pi (test : port 8081)
 DOMOTICZ_IDX = 42                       # IDX du compteur P1 existant
 ENEDIS_PRM = '21376845140606'          # PRM du fichier Excel
 BACKUP_FILE = '/home/pi/Outils/backup/domoticz_20261212_191739.db'
