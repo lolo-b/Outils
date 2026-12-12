@@ -1,143 +1,198 @@
 #!/usr/bin/env python3
-"""Read-only manual Enedis XLSX -> Domoticz P1 historical import planner.
+"""Manual Enedis Excel -> Domoticz P1 historical import, IDX 42.
 
-No API calls to Enedis, no SQLite access, no writes to Domoticz.
-Only Python standard library is required. Dates in the Excel export are parsed
-from actual Excel cells, not from a CSV conversion.
+Python standard library only. Default: dry-run. --apply enables HTTP writes.
+Never opens or writes the Domoticz SQLite database. Never contacts Conso API.
 """
 import argparse
 import datetime as dt
-from decimal import Decimal, InvalidOperation
 import json
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
-import urllib.error
 import zipfile
 import xml.etree.ElementTree as ET
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-NS={'m':'http://schemas.openxmlformats.org/spreadsheetml/2006/main',
-    'r':'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
-    'p':'http://schemas.openxmlformats.org/package/2006/relationships'}
-M='{'+NS['m']+'}'
+M='{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+R='{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'
+# ============================================================================
+# CONFIGURATION - MODIFIER CETTE SECTION SI LE MATERIEL OU DOMOTICZ CHANGE
+# ============================================================================
+DOMOTICZ_HOST = "192.168.1.75"          # Domoticz local sur le Raspberry Pi
+DOMOTICZ_PORT = 8080                 # 8080 production ; 8081 instance de test
+DOMOTICZ_SCHEME = "http"             # "http" (local) ou "https"
+DOMOTICZ_IDX = 42                    # IDX du dispositif P1 Smart Meter
+ENEDIS_PRM = "21376845140606"      # PRM / PDL a 14 chiffres
+EXCEL_FILENAME = "Export_Conso.xlsx" # Fichier dans le meme dossier que le script
+EXCEL_SHEET = "Export Consommation Quotidienne"
+EXCEL_PRM_CELL = "C8"
+EXCEL_HEADER_ROW = 14
+EXCEL_DATE_COLUMN = "B"
+EXCEL_KWH_COLUMN = "C"
+BACKUP_FILE = "/home/pi/Outils/backup/domoticz_20261212_191739.db"
+HTTP_TIMEOUT_SECONDS = 25
+VERIFY_DELAY_SECONDS = 1
+GRAPH_RANGE = "month"               # Periode API graph de Domoticz
+P1_TYPE = 250                       # Type du compteur Linky existant
+P1_SUBTYPE = 1                      # Sous-type Energy
+# ============================================================================
 
-def text_of(cell, strings):
-    if cell is None: return None
-    typ=cell.get('t'); v=cell.find(M+'v')
-    if typ=='inlineStr': return ''.join(x.text or '' for x in cell.iter(M+'t'))
-    if v is None: return None
-    if typ=='s': return strings[int(v.text)]
-    return v.text
+DEFAULT_DOMOTICZ_URL = f"{DOMOTICZ_SCHEME}://{DOMOTICZ_HOST}:{DOMOTICZ_PORT}"
 
-def excel_date(raw):
-    if raw is None: raise ValueError('missing date')
-    s=str(raw).strip()
-    if s.replace('.','',1).isdigit():
-        return (dt.datetime(1899,12,30)+dt.timedelta(days=float(s))).date()
-    for fmt in ('%d/%m/%Y','%Y-%m-%d','%d-%m-%Y'):
-        try: return dt.datetime.strptime(s[:10],fmt).date()
-        except ValueError: pass
-    raise ValueError('Unrecognized date: '+s)
 
-def read_xlsx(path):
+def read_excel(path):
     with zipfile.ZipFile(path) as z:
-        strings=[]
+        ss=[]
         if 'xl/sharedStrings.xml' in z.namelist():
             root=ET.fromstring(z.read('xl/sharedStrings.xml'))
-            strings=[''.join(t.text or '' for t in si.iter(M+'t')) for si in root.findall(M+'si')]
-        book=ET.fromstring(z.read('xl/workbook.xml'))
-        rels=ET.fromstring(z.read('xl/_rels/workbook.xml.rels'))
-        relmap={r.get('Id'):r.get('Target') for r in rels}
+            ss=[''.join(t.text or '' for t in si.iter(M+'t')) for si in root.findall(M+'si')]
+        wb=ET.fromstring(z.read('xl/workbook.xml'))
+        relroot=ET.fromstring(z.read('xl/_rels/workbook.xml.rels'))
+        rels={e.get('Id'):e.get('Target') for e in relroot}
         target=None
-        for sh in book.find(M+'sheets'):
-            if sh.get('name')=='Export Consommation Quotidienne':
-                target=relmap[sh.get('{'+NS['r']+'}id')]
+        for sh in wb.find(M+'sheets'):
+            if sh.get('name')==EXCEL_SHEET:
+                target=rels[sh.get(R)]
                 break
-        if not target: raise ValueError('Missing sheet: Export Consommation Quotidienne')
-        name=target.lstrip('/') if target.startswith('/') else 'xl/'+target
-        root=ET.fromstring(z.read(name))
+        if not target: raise ValueError('Sheet Export Consommation Quotidienne missing')
+        filename=target.lstrip('/') if target.startswith('/') else 'xl/'+target
+        sheet=ET.fromstring(z.read(filename))
         rows={}
-        for row in root.findall('.//m:sheetData/m:row',NS):
-            n=int(row.get('r'))
-            cells={c.get('r').rstrip('0123456789'):text_of(c,strings) for c in row.findall(M+'c')}
-            rows[n]=cells
-        prm=str(rows.get(8,{}).get('C','')).strip()
-        if not prm.isdigit() or len(prm)!=14:
-            raise ValueError('Invalid or missing PRM in C8: '+prm)
-        if str(rows.get(14,{}).get('B','')).strip().lower()!='date':
-            raise ValueError('Unexpected column B header on row 14')
-        if 'kwh' not in str(rows.get(14,{}).get('C','')).lower():
-            raise ValueError('Unexpected column C header: expected kWh')
-        data={}; unavailable=[]
+        for row in sheet.iter(M+'row'):
+            cells={}
+            for c in row.findall(M+'c'):
+                col=c.get('r').rstrip('0123456789')
+                v=c.find(M+'v')
+                if c.get('t')=='inlineStr': value=''.join(t.text or '' for t in c.iter(M+'t'))
+                elif v is None: value=None
+                elif c.get('t')=='s': value=ss[int(v.text)]
+                else: value=v.text
+                cells[col]=value
+            rows[int(row.get('r'))]=cells
+        prm=str(rows.get(int(''.join(filter(str.isdigit, EXCEL_PRM_CELL))),{}).get(''.join(filter(str.isalpha, EXCEL_PRM_CELL)),'')).strip()
+        if prm!=ENEDIS_PRM: raise ValueError('PRM mismatch in Excel')
+        if str(rows.get(EXCEL_HEADER_ROW,{}).get(EXCEL_DATE_COLUMN,'')).strip().lower()!='date' or 'kwh' not in str(rows.get(EXCEL_HEADER_ROW,{}).get(EXCEL_KWH_COLUMN,'')).lower():
+            raise ValueError('Unexpected Excel columns B/C at row 14')
+        result={}; na=[]
         for n in sorted(rows):
-            if n<15: continue
-            rawdate=rows[n].get('B'); raw=rows[n].get('C')
+            if n<=EXCEL_HEADER_ROW: continue
+            rawdate=rows[n].get(EXCEL_DATE_COLUMN)
             if rawdate is None: continue
-            d=excel_date(rawdate)
+            if str(rawdate).replace('.','',1).isdigit():
+                day=(dt.datetime(1899,12,30)+dt.timedelta(days=float(rawdate))).date()
+            else:
+                day=None
+                for fmt in ('%d/%m/%Y','%Y-%m-%d'):
+                    try: day=dt.datetime.strptime(str(rawdate)[:10],fmt).date(); break
+                    except ValueError: pass
+                if day is None: raise ValueError('Invalid date at Excel row {}'.format(n))
+            raw=rows[n].get(EXCEL_KWH_COLUMN)
             if raw is None or str(raw).strip().upper() in ('NA','N/A',''):
-                unavailable.append(d); continue
+                na.append(day); continue
             try: wh=Decimal(str(raw).replace(',','.'))*1000
-            except InvalidOperation as e: raise ValueError('Invalid kWh on row '+str(n)) from e
+            except InvalidOperation: raise ValueError('Invalid consumption at Excel row {}'.format(n))
             if not wh.is_finite() or wh<0 or wh!=wh.to_integral_value():
-                raise ValueError('Invalid / fractional Wh on row '+str(n)+': '+str(raw))
-            if d in data and data[d]!=int(wh):
-                raise ValueError('Conflicting duplicate date '+str(d))
-            data[d]=int(wh)
-        if not data: raise ValueError('No valid daily consumption rows')
-        return prm,data,unavailable
+                raise ValueError('Invalid Wh at Excel row {}'.format(n))
+            if day in result: raise ValueError('Duplicate Excel date {}'.format(day))
+            result[day]=int(wh)
+        if not result: raise ValueError('No daily data in Excel')
+        return result,na
 
-def get_domoticz(base,idx):
-    url=base.rstrip('/')+'/json.htm?'+urllib.parse.urlencode({'type':'command','param':'graph','idx':idx,'sensor':'counter','range':'month'})
+
+def http_json(url):
+    req=urllib.request.Request(url,headers={'Accept':'application/json','User-Agent':'linky-excel-import/1.0'})
     try:
-        with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept':'application/json'}),timeout=20) as resp:
-            payload=json.load(resp)
-    except (urllib.error.URLError,ValueError) as e: raise RuntimeError('Domoticz graph GET failed: '+str(e)) from e
-    if payload.get('status')!='OK' or not isinstance(payload.get('result'),list):
-        raise RuntimeError('Unexpected Domoticz graph response')
-    history={}
-    for r in payload['result']:
-        d=dt.date.fromisoformat(r['d'][:10]); val=Decimal(str(r['v1']))*1000
-        if val!=val.to_integral_value(): raise RuntimeError('Unexpected Domoticz units on '+str(d))
-        history[d]=int(val)
-    if not history: raise RuntimeError('Empty graph; refusing to classify missing dates')
-    return history
+        with urllib.request.urlopen(req,timeout=HTTP_TIMEOUT_SECONDS) as response:
+            data=json.load(response)
+    except (urllib.error.URLError,ValueError,TimeoutError) as exc:
+        raise RuntimeError('HTTP request failed: {}'.format(exc)) from exc
+    if not isinstance(data,dict) or data.get('status')!='OK':
+        raise RuntimeError('Domoticz did not return status OK: {}'.format(str(data)[:300]))
+    return data
+
+
+def graph(base):
+    url=base+'/json.htm?'+urllib.parse.urlencode({'type':'command','param':'graph','idx':DOMOTICZ_IDX,'sensor':'counter','range':GRAPH_RANGE})
+    data=http_json(url)
+    if not isinstance(data.get('result'),list) or not data['result']:
+        raise RuntimeError('No graph data for IDX 42')
+    values={}
+    for row in data['result']:
+        day=dt.date.fromisoformat(row['d'][:10]); wh=Decimal(str(row['v1']))*1000
+        if wh!=wh.to_integral_value(): raise RuntimeError('Unexpected Domoticz precision')
+        values[day]=int(wh)
+    return values
+
 
 def main():
-    ap=argparse.ArgumentParser(description='Read-only Enedis XLSX / Domoticz HTTP comparison')
-    ap.add_argument('xlsx',help='Enedis Export_Conso.xlsx')
-    ap.add_argument('--domoticz',default='http://192.168.1.75:8080')
-    ap.add_argument('--idx',type=int,default=42)
-    ap.add_argument('--prm',default='21376845140606')
+    ap=argparse.ArgumentParser(description='Manual Excel import into existing Domoticz P1 IDX 42; dry-run by default')
+    ap.add_argument('xlsx', nargs='?', default=str(Path(__file__).resolve().parent / EXCEL_FILENAME), help='Enedis Excel export')
+    ap.add_argument('--domoticz',default=DEFAULT_DOMOTICZ_URL)
+    ap.add_argument('--apply',action='store_true',help='ENABLE historical HTTP writes')
+    ap.add_argument('--confirm',default='',help='Required with --apply: IMPORT_IDX42')
+    ap.add_argument('--backup',default=BACKUP_FILE,help='Existing verified production backup')
     args=ap.parse_args()
-    if not Path(args.xlsx).is_file(): ap.error('Excel file not found')
-    prm,excel,unavailable=read_xlsx(args.xlsx)
-    if prm!=args.prm: raise RuntimeError('PRM mismatch: Excel does not match expected meter')
-    stored=get_domoticz(args.domoticz,args.idx)
-    earliest=min(stored)
-    print('READ-ONLY MODE: no Enedis API calls, no SQLite, no Domoticz writes.')
-    print('PRM:',prm,'| IDX:',args.idx)
-    print('Excel:',len(excel),'daily values; range',min(excel),'to',max(excel))
-    print('Domoticz month graph:',len(stored),'values; range',min(stored),'to',max(stored))
-    print('\nDATE        EXCEL kWh    DOMOTICZ kWh    STATUS')
-    counts={}; candidates=[]
-    for d,wh in sorted(excel.items()):
-        old=stored.get(d)
-        if old is not None: status='ALREADY PRESENT' if old==wh else 'DIFFERENT - DO NOT OVERWRITE'
-        elif d<earliest: status='OUTSIDE GRAPH COVERAGE - UNKNOWN'
-        else: status='CANDIDATE MISSING'; candidates.append((d,wh))
-        counts[status]=counts.get(status,0)+1
-        print('{}   {:>9.3f}    {:>11}    {}'.format(d,wh/1000,'{:.3f}'.format(old/1000) if old is not None else '-',status))
-    for d in unavailable: print(d,'NA in Excel - skipped')
-    print('\nCandidates for later isolated testing (NOT EXECUTED):')
-    for d,wh in candidates:
-        # Based on the historical P1 plugin structure; not validated for HTTP insertion.
-        svalue='{};0;0;0;0;0;{}'.format(wh,d.isoformat())
-        print(d, 'svalue='+svalue)
-    print('\nSummary:',counts,'| NA:',len(unavailable))
-    print('IMPORTANT: Historical HTTP insertion format remains unvalidated. No write command is executed.')
+    base=args.domoticz.rstrip('/')
+    if not (urllib.parse.urlsplit(base).hostname in ('127.0.0.1','localhost') and urllib.parse.urlsplit(base).scheme in ('http','https')):
+        ap.error('Only loopback Domoticz URL allowed (run on Raspberry Pi)')
+    if args.apply:
+        if args.confirm!='IMPORT_IDX42': ap.error('--apply requires --confirm IMPORT_IDX42')
+        if not Path(args.backup).is_file() or Path(args.backup).stat().st_size<1024*1024:
+            ap.error('Verified backup file not found; refusing writes')
+    excel,na=read_excel(args.xlsx)
+    existing=graph(base)
+    latest=max(existing)
+    print('Mode:', 'HTTP IMPORT ENABLED' if args.apply else 'DRY-RUN (no writes)')
+    print('IDX 42 | Excel {} days | graph {} days, latest {}'.format(len(excel),len(existing),latest))
+    print('NOTE: graph is a limited period; only dates AFTER its latest recorded date can be considered.')
+    candidates=[]
+    for day,wh in sorted(excel.items()):
+        if day in existing:
+            if existing[day]!=wh: raise RuntimeError('Existing value differs on {}; refusing import'.format(day))
+            print('{} {:7.3f} kWh ALREADY PRESENT'.format(day,wh/1000))
+        elif day<=latest:
+            print('{} {:7.3f} kWh UNKNOWN (inside/older than graph period), SKIPPED'.format(day,wh/1000))
+        else:
+            print('{} {:7.3f} kWh CANDIDATE'.format(day,wh/1000)); candidates.append((day,wh))
+    if na: print('Excel NA dates (never treated as zero):',', '.join(map(str,na)))
+    if not candidates:
+        print('No eligible new days. No writes.'); return
+    if candidates[0][0]!=latest+dt.timedelta(days=1):
+        raise RuntimeError('Gap after latest Domoticz date; refusing import')
+    for (d,_),(next_d,_) in zip(candidates,candidates[1:]):
+        if next_d!=d+dt.timedelta(days=1): raise RuntimeError('Non-consecutive candidate dates; refusing import')
+    print('Eligible:',len(candidates),'days; total {:.3f} kWh'.format(sum(v for _,v in candidates)/1000))
+    if not args.apply:
+        print('Dry-run complete. Use --apply --confirm IMPORT_IDX42 only after accepting HTTP historical insertion risk.')
+        return
+    # The P1 historical format is derived from the installed plugin. The HTTP
+    # endpoint has not been validated on this Domoticz build. Stop on any mismatch.
+    for day,wh in candidates:
+        before=graph(base)
+        if day in before:
+            if before[day]==wh:
+                print(day,'already inserted; skip'); continue
+            raise RuntimeError('Conflict before write on {}'.format(day))
+        if max(before)!=day-dt.timedelta(days=1):
+            raise RuntimeError('Graph boundary changed; stop before {}'.format(day))
+        svalue='{};0;0;0;0;0;{}'.format(wh,day.isoformat())
+        url=base+'/json.htm?'+urllib.parse.urlencode({'type':'command','param':'udevice','idx':DOMOTICZ_IDX,'nvalue':0,'svalue':svalue})
+        print('Sending historical update for',day,flush=True)
+        http_json(url)
+        time.sleep(VERIFY_DELAY_SECONDS)
+        after=graph(base)
+        if after.get(day)!=wh:
+            raise RuntimeError('STOP: write response OK but historical graph does not match {} (expected {} Wh, found {}). Do not retry blindly.'.format(day,wh,after.get(day)))
+        if any(after.get(d)!=v for d,v in before.items()):
+            raise RuntimeError('STOP: existing historical graph values changed during import')
+        print('VERIFIED:',day,'=',wh,'Wh',flush=True)
+    print('Import completed. Historical values verified through Domoticz graph.')
 
 if __name__=='__main__':
     try: main()
-    except (ValueError,RuntimeError,zipfile.BadZipFile,KeyError) as e:
-        print('ERROR:',e,file=sys.stderr); sys.exit(1)
+    except (RuntimeError,ValueError,KeyError,zipfile.BadZipFile) as exc:
+        print('ERROR:',exc,file=sys.stderr); sys.exit(1)
