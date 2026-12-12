@@ -106,7 +106,7 @@ def get_domoticz(base,idx):
 def main():
     ap=argparse.ArgumentParser(description='Read-only Enedis XLSX / Domoticz HTTP comparison')
     ap.add_argument('xlsx',help='Enedis Export_Conso.xlsx')
-    ap.add_argument('--domoticz',default='http://127.0.0.1:8080')
+    ap.add_argument('--domoticz',default='http://192.168.1.75:8080')
     ap.add_argument('--idx',type=int,default=42)
     ap.add_argument('--prm',default='21376845140606')
     args=ap.parse_args()
